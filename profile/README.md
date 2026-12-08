@@ -1,93 +1,68 @@
-# Bakery Data Platform – Phase 1
+# maison douce bakery: data platform
 
-A minimal AWS data platform for a newly opened bakery. It provides **morning business reports** and an **AI assistant** for the owner, for about **$27/month** plus LLM usage.
+A small data platform on AWS for a fictional bakery: daily business reports and an AI assistant that answers the owner's questions with charts.
+It is a learning project in DevOps and platform engineering, built to enterprise practice at small scale.
 
-> Learning project. The bakery's sales app (BE/FE) and its base infrastructure (VPC, RDS, ALB, domain) are assumed to exist already. The data platform is built on top of them.
+## Architecture
 
-<!-- IMAGE: Data Platform (overview) -->
-![Data Platform](./assets/phase_1/images/data_platform.png)
+```mermaid
+flowchart LR
+  api[Open-Meteo API] --> lambda[Lambda + dlt] --> s3[(S3 raw)]
+  sim[commerce-api<br/>sales simulator] --> bakery
+  s3 -->|load| raw
+  subgraph rds[RDS PostgreSQL]
+    bakery[(bakery)]
+    raw[(raw)]
+    marts[(marts)]
+    bakery -->|dbt| marts
+    raw -->|dbt| marts
+  end
+  dagu[Dagu] -.->|runs| lambda
+  dagu -.->|runs| s3
+  marts --> cube[Cube]
+  bakery --> cube
+  subgraph apps[AI and data apps on ECS Fargate]
+    cube --> cubemcp[cube-mcp]
+    dbhub[DBHub<br/>fixed reports]
+    marmot[Marmot catalog]
+    agent[AI agent<br/>LangGraph]
+    ui[Chat UI]
+    ui --> agent
+    agent -->|MCP| dbhub
+    agent -->|MCP| cubemcp
+    agent -->|MCP| marmot
+  end
+  marts --> dbhub
+  user((Owner)) -->|ALB + Cognito| ui
+```
 
----
+- **Ingestion.** Every day at 05:00 ICT, Dagu invokes a Lambda that writes weather data to S3, then loads it into `raw` with dlt.
+- **Transformation.** dbt builds `staging`, `intermediate`, `marts` and `snapshots` from `bakery` and `raw`, with data tests.
+- **Catalog.** Marmot holds table metadata, business definitions and lineage (OpenLineage).
+- **Assistant.** The agent (OpenAI) uses fixed DBHub reports first, then the Cube semantic layer, with Marmot for context. Database access is read-only.
 
-## Requirements
+## Platform
 
-- **Morning reports** for the owner (sales, branches, channels, products, inventory, waste). Yesterday's data (T-1) is fresh enough.
-- **Ask questions in natural language** and get charts back. There is one user, and slow responses are acceptable.
-- **Ingest one external API** in addition to the app's PostgreSQL data.
-- A **data catalog** and a **semantic layer**, so the AI understands the data and queries it safely.
+- Terraform for AWS and GitHub, one state per stack; CI plans on pull requests and applies on `main`.
+- ECS Fargate (ARM64), RDS, ALB, no NAT Gateway; images pinned by digest.
+- Permission boundary for CI identities, CloudTrail, secrets in SSM Parameter Store.
+- The chat, Dagu and Marmot are public behind a login; everything else is reached through SSM port forwarding.
 
-**Constraints:**
-- The data volume is tiny. Optimize for small scale and do not design for large scale yet.
-- Make use of the AWS free tier and the shared infrastructure.
-- One data engineer runs the platform.
-- Have no impact on the sales app.
+## Repositories
 
-## Current state
-
-| Existing (shared with the sales app) | Data platform (code ready, runs on docker-compose) |
+| Repository | Content |
 |---|---|
-| VPC, subnets, RDS PostgreSQL (OLTP), domain, ALB, ECR | Dagu, dbt-postgres, dlt, Cube, Marmot, DBHub, Cube MCP, AI agent (FastAPI + LangGraph), chat web UI (Next.js) |
-
-## Solution
-
-### 1. Ingestion: API → S3 → PostgreSQL
-
-Every day at 05:00 ICT, with `run_date` = the previous day in ICT. Bread is baked fresh daily and nothing is sold after closing, so yesterday is complete by 05:00:
-1. Dagu invokes **Lambda + dlt**, which runs outside the VPC, to pull from the API and write JSONL to **S3**.
-2. Dagu reads S3 through the **S3 Gateway Endpoint** and merges the data into `app.raw`.
-
-<!-- IMAGE: Data Ingestion -->
-![Data Ingestion](./assets/phase_1/images/data_ingestion.png)
-
-### 2. Transformation: dbt on RDS
-
-dbt runs **inside the Dagu container**, but PostgreSQL does the actual compute. Models flow `raw` + `public` → `staging` → `intermediate` → `marts`.
-
-<!-- IMAGE: Data Transformation -->
-![Data Transformation](./assets/phase_1/images/data_transformation.png)
-
-### 3. AI Agent
-
-The owner signs in to the web UI through the ALB with Cognito. The agent uses **OpenAI** and calls tools over **MCP**:
-- **Marmot** for business context.
-- **DBHub** for curated reports and read-only SQL, through Cube's SQL API.
-- **cube-mcp** for semantic queries.
-
-The AI only reads `marts`, using a read-only database user.
-
-<!-- IMAGE: AI Agent -->
-![AI Agent](./assets/phase_1/images/ai_agent.png)
-
-### Key decisions
-
-| Decision | Why |
-|---|---|
-| Use the existing RDS as the transform engine (dbt-postgres, separate schemas) | The data is tiny and runs happen before opening hours, so a separate warehouse is not needed |
-| Run all services in **one ECS Fargate task (ARM)**, 24/7 | One CPU/RAM allocation, one public IP and no OS patching. Cheaper than 7 separate services |
-| Run dbt inside the Dagu container | Postgres does the heavy work, so Lambda or a separate RunTask is not worth it |
-| Run Lambda **outside the VPC** for extraction, with S3 as the hand-off | Stays in the free tier, needs no NAT Gateway, and keeps raw data for replays |
-| **No NAT Gateway**. Use the free S3 Gateway Endpoint; the task has a public IP and no inbound rules | Saves about $30/month |
-| Reuse the **existing ALB** with Cognito; admin UIs only through SSM port forwarding | No extra ALB, and no admin ports exposed |
-| AI reads only `marts`, through Cube and DBHub (read-only user with `statement_timeout`) | Protects the OLTP database and the raw data |
-| Terraform with a single environment; secrets in SSM Parameter Store | Reproducible. The Parameter Store Standard tier is free |
-
-### Estimated cost
-
-| Item | ~ USD/month |
-|---|---|
-| Fargate 0.5 vCPU / 4 GB ARM, 24/7 | 22 |
-| Public IPv4 | 3.65 |
-| S3, EFS, ECR | ~1 |
-| Lambda, SSM, CloudWatch Logs, SNS, Cognito | ~0 (free tier) |
-| **Total** | **~27 + OpenAI** |
-
-## Limits and next steps
-
-This design is intentionally small-scale. These signals mean it is time to move on:
-
-| Signal | Next step |
-|---|---|
-| dbt slows RDS down or runs into opening hours | Separate analytics RDS, or S3 + Iceberg + Athena |
-| More AI users | Per-user access control and persistent chat history |
-| Data needs to be fresher than T-1 | Intraday ingestion or CDC |
-| Heavier jobs | Move them to ECS RunTask or AWS Batch |
+| [platform-aws-foundation](https://github.com/maison-douce-bakery/platform-aws-foundation) | State, guardrails, CI identities, audit, registry, DNS |
+| [platform-github](https://github.com/maison-douce-bakery/platform-github) | Organization, repositories and rulesets as code |
+| [platform-terraform-modules](https://github.com/maison-douce-bakery/platform-terraform-modules) | Versioned Terraform modules |
+| [platform-infra-live](https://github.com/maison-douce-bakery/platform-infra-live) | Running infrastructure |
+| [platform-deployments](https://github.com/maison-douce-bakery/platform-deployments) | GitOps for in-house apps |
+| [platform-ci-workflows](https://github.com/maison-douce-bakery/platform-ci-workflows) | Reusable GitHub Actions workflows |
+| [data-orchestration](https://github.com/maison-douce-bakery/data-orchestration) | Dagu DAGs and the dbt runtime image |
+| [data-ingestion](https://github.com/maison-douce-bakery/data-ingestion) | Weather pipeline |
+| [data-transform](https://github.com/maison-douce-bakery/data-transform) | dbt warehouse |
+| [data-catalog](https://github.com/maison-douce-bakery/data-catalog) | Marmot image and metadata |
+| [data-semantic](https://github.com/maison-douce-bakery/data-semantic) | Cube semantic model |
+| [data-mcp](https://github.com/maison-douce-bakery/data-mcp) | MCP servers: Cube and DBHub |
+| [data-assistant](https://github.com/maison-douce-bakery/data-assistant) | AI agent and chat UI |
+| [commerce-api](https://github.com/maison-douce-bakery/commerce-api) | Sales simulator |
